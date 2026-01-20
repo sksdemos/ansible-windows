@@ -1,0 +1,143 @@
+Prerequisites
+-------------
+Install 2 instances of Windows Server 2022 with Desktop Experience, 1 instance of Windows Server 2022 Core
+Install 1 instance of Fedora Core 40
+
+Name the VMs with their purpose as follows:
+
+001-WinSrv22-ad	   192.168.2.50		- Runs AD				pwd: Letmein#5000, domain: powerware.com
+002-WinSrv22-n1	   192.168.2.51		- Windows Server 2022 Managed node 1
+003-WinSrv22-n2	   192.168.2.52		- Windows Server 2022 Managed node 2
+004-WinSrv22-cr	   192.168.2.53         - Windows Server 2022 Managed node 3
+005-f40ws-con	   192.168.2.54		- Ansible Controller			uid: testuser pwd: user#1970
+
+
+STEP 1
+Install Active Directory Domain Service on 001-WinSrv22-ad VM
+set the name of the host to DC1
+Set a static IP for the host before setting up AD
+Forest root: powerware.com
+
+
+How to Install Active Directory on Windows Server 2022
+
+Article
+https://www.easeus.com/todo-backup-guide/how-to-install-active-directory-on-windows-server-2022.html
+
+Video
+https://www.youtube.com/watch?v=yQtI8JdbNqM
+
+AD Core Concepts
+https://learn.microsoft.com/en-us/windows/win32/ad/core-concepts-of-active-directory-domain-services
+
+
+
+Step 2
+Configure Ansible for Kerberos Authentication on 005-f40ws-con VM
+
+--- Installing the Kerberos package
+$ sudo dnf install krb5-devel krb5-libs krb5-workstation python3-devel
+
+Once installed the kinit, klist, and krb5-config packages will be available.
+
+--- Test using the following command
+$ krb5-config --version
+Kerberos 5 release 1.21.3
+
+
+--- Install Development Tools
+$ sudo dnf groupinstall "Development Tools"
+
+--- Build the psrp and winrm connection plugins for Kerberos authentication. 
+pip3 install "pypsrp[kerberos]<=1.0.0"  # for psrp
+pip3 install "pywinrm[kerberos]>=0.4.0"  # for winrm
+
+
+Configuring Host Kerberos
+
+Once the dependencies have been installed, Kerberos needs to be configured so that it can communicate with a domain. Most Kerberos implementations can either find a domain using DNS or through manual configuration in the /etc/krb5.conf file. For details on what can be set in the /etc/krb5.conf file see krb5.conf for more details. A simple krb5.conf file that uses DNS to lookup the KDC would be:
+
+[libdefaults]
+    # Not required but helpful if the realm cannot be determined from the hostname
+    default_realm = DC1.POWERWARE.COM
+
+    # Enabled KDC lookups from DNS SRV records
+    dns_lookup_kdc = true
+    
+    
+With the above configuration when a Kerberos ticket is requested for the server server.my.domain.com the Kerberos library will do an SRV lookup for _kerberos._udp.my.domain.com and _kerberos._tcp.my.domain.com to find the KDC. 
+
+Another alternative is to to manually set the KDC realms as follows:
+
+[libdefaults]
+    default_realm = DC1.POWERWARE.COM
+    dns_lookup_kdc = false
+
+[realms]
+    POWERWARE.COM = {
+        kdc = DC1.POWERWARE.COM
+    }
+NOTE: You can add additional domain controller in the above setting eg kdc = DC2.POWERWARE.COM
+
+[domain_realm]
+    .powerware.com = POWERWARE.COM
+    powerware.com = POWERWARE.COM
+
+With this configuration any request for a ticket with the DNS suffix .my.domain.com and my.domain.com itself will be sent to the KDC dc1.powerware.com with a fallback to dc2.powerware.com.
+
+
+Verifying Kerberos Configuration
+
+To verify that Kerberos is working correctly, you can use the kinit command to obtain a ticket for a user in the domain. The following command will request a ticket for the user username in the domain MY.DOMAIN.COM:
+
+$ kinit administrator@POWERWARE.COM
+Password for administrator@POWERWARE.COM: 
+
+If the password is correct, the command will return without any output. To verify that the ticket has been obtained, you can use the klist command:
+
+$ klist
+Ticket cache: KCM:0
+Default principal: administrator@POWERWARE.COM
+
+Valid starting       Expires              Service principal
+09/17/2024 23:03:53  09/18/2024 09:03:53  krbtgt/POWERWARE.COM@POWERWARE.COM
+	renew until 09/24/2024 23:03:46
+
+If successful, this validates that the Kerberos configuration is correct and that the user can obtain a Ticket Granting Ticket (TGT) from the KDC. If kinit is unable to find the KDC for the requested realm, verify your Kerberos configuration by ensuring DNS can locate the KDC using the SRV records or that the KDC is manually mapped in the krb5.conf.
+
+
+
+Delegation
+----------
+Kerberos delegation allows the credentials to traverse multiple hops. This is useful when you need to authenticate to a server and then have that server authenticate to another server on your behalf. To enable delegation, you must:
+
+    request a forwardable TGT when obtaining a ticket with kinit
+
+    request the connection plugin to allow delegation to the server
+
+    the AD user is not marked as sensitive and cannot be delegated and is not a member of the Protected Users group
+
+    depending on the krb5.conf configuration, the target server may need to allow unconstrained delegation through its AD object delegation settings
+
+To request a forwardable TGT, either add the -f flag to the kinit command or set the forwardable = true option in the [libdefaults] section of the krb5.conf file. If you are using the psrp or winrm connection plugin to retrieve the TGT from the user’s password in the inventory, it will automatically request a forwardable TGT if the connection plugin is configured to use delegation.
+
+To have the connection plugin delegate the credentials it will need to set the following hostvar in the inventory:
+
+# psrp
+ansible_psrp_negotiate_delegate: true
+
+# winrm
+ansible_winrm_kerberos_delegation: true
+
+# ssh
+ansible_ssh_common_args: -o GSSAPIDelegateCredentials=yes
+
+
+
+Install Ansible on the Controller VM
+------------------------------------
+
+pip install --user 'ansible<2.17'
+ansible --version
+
+
